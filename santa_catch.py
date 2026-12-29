@@ -40,7 +40,7 @@ PHONE_RE = re.compile(r"^[6-9]\d{9}$")
 OTP_RE = re.compile(r"^\d{4}$")
 
 MIN_SCORE = 100
-MAX_SCORE = 5000
+MAX_SCORE = 1000
 DEFAULT_CEILING = 400
 MAX_PLAYS_PER_HOUR = 15
 MAX_PLAYS_PER_DAY = 200
@@ -52,7 +52,7 @@ OTP_MIN_INTERVAL_SEC = 60
 SCORE_HISTORY_LEN = 80
 HTTP_TIMEOUT = 25
 
-SCORE_REJECT_CODES = {"invalid_score", "score_out_of_range", "invalid_stats", "score_too_high"}
+SCORE_REJECT_CODES = {"invalid_score", "score_out_of_range", "invalid_stats", "score_too_high", "score_implausible"}
 
 UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
 UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip()
@@ -398,57 +398,41 @@ def make_consistent_stats(rng, ceiling, learned):
     if k <= 0.1:
         k = 1.0
     ceiling = max(float(MIN_SCORE) + 20.0, min(float(MAX_SCORE), float(ceiling)))
-    target_lo = ceiling * 0.92
-    target_hi = ceiling
+    target_lo = ceiling * 0.88
+    target_hi = ceiling * 0.98
 
-    for _ in range(200):
-        target = rng.uniform(target_lo, target_hi)
-        base_target = target / k
-        serves_lo = max(1, int(base_target * 0.02))
-        serves_hi = max(serves_lo + 1, int(base_target * 0.08))
-        serves = rng.randint(serves_lo, serves_hi)
-        rem = base_target - 10 * serves
-        if rem < 2:
+    for _ in range(300):
+        total_catches = rng.randint(100, 240)
+        serves = max(1, int(total_catches * rng.uniform(0.15, 0.35)))
+        non_serve = total_catches - serves
+        golds = int(non_serve * rng.uniform(0.15, 0.30))
+        scoops = non_serve - golds
+        if scoops < 20:
             continue
-        coal_max = min(3, max(0, int(rem / 25)))
-        coal = rng.randint(0, coal_max)
-        rem2 = rem + 1.5 * coal
-        if rem2 < 2:
-            continue
-        golds_max = min(20, max(0, int(rem2 / 3)))
-        golds = rng.randint(0, golds_max) if golds_max > 0 else 0
-        rem3 = rem2 - 2 * golds
-        if rem3 < 1:
-            continue
-        scoops = int(round(rem3))
-        if scoops < 1 or scoops > 600:
-            continue
+        misses = rng.randint(2, 10)
+        coal = rng.randint(0, min(3, misses))
         base = scoops + 2 * golds + 10 * serves - 1.5 * coal
         derived = round(k * base, 2)
         if target_lo <= derived <= target_hi:
-            top_lo = max(1, scoops // 2)
-            top_hi = max(top_lo + 1, scoops + golds)
+            segments = misses + 1
+            avg_streak = total_catches // segments
+            top_lo = max(1, avg_streak)
+            top_hi = min(total_catches, max(top_lo + 1, avg_streak * 3))
             top_streak = rng.randint(top_lo, top_hi)
             return {
                 "score": derived, "scoops": scoops, "golds": golds,
                 "coal_hits": coal, "serves": serves,
-                "top_streak": min(top_streak, scoops + golds),
-                "misses": rng.randint(2, 9),
+                "top_streak": top_streak, "misses": misses,
             }
 
-    base_target = target_lo / k
-    serves = max(1, int(base_target // 10))
-    rem = base_target - 10 * serves
-    if rem < 1:
-        serves = max(1, serves - 1)
-        rem = base_target - 10 * serves
-    scoops = max(1, int(round(rem)))
-    base = scoops + 10 * serves
-    derived = round(k * base, 2)
+    serves = 20
+    golds = 10
+    scoops = 40
+    base = scoops + 2 * golds + 10 * serves
     return {
-        "score": derived, "scoops": scoops, "golds": 0,
+        "score": round(k * base, 2), "scoops": scoops, "golds": golds,
         "coal_hits": 0, "serves": serves,
-        "top_streak": max(1, scoops // 2), "misses": 3,
+        "top_streak": 15, "misses": 3,
     }
 
 
@@ -643,7 +627,7 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
                 a["score_history"] = hist[-SCORE_HISTORY_LEN:]
                 a["max_accepted_score"] = max(a.get("max_accepted_score", 0.0), body["score"])
                 cur_ceil = float(a.get("score_ceiling", DEFAULT_CEILING))
-                a["score_ceiling"] = min(float(MAX_SCORE), max(cur_ceil * 1.12, body["score"] * 1.10))
+                a["score_ceiling"] = min(float(MAX_SCORE), max(cur_ceil * 1.08, body["score"] * 1.05))
             update_account(db, phone, _upd_ok)
 
             _status(
@@ -666,7 +650,7 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
                 a["score_history"] = hist[-SCORE_HISTORY_LEN:]
                 if code in SCORE_REJECT_CODES:
                     cur = float(a.get("score_ceiling", DEFAULT_CEILING))
-                    a["score_ceiling"] = max(float(DEFAULT_CEILING) * 0.9, cur * 0.92)
+                    a["score_ceiling"] = max(float(DEFAULT_CEILING) * 0.9, cur * 0.88)
             update_account(db, phone, _upd_fail)
 
             if code in SCORE_REJECT_CODES:
