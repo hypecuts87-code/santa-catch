@@ -42,9 +42,9 @@ OTP_RE = re.compile(r"^\d{4}$")
 
 MIN_SCORE = 100
 MAX_SCORE = 520
-DEFAULT_CEILING = 500
-MAX_PLAYS_PER_HOUR = 8
-MAX_PLAYS_PER_DAY = 70
+DEFAULT_CEILING = 400
+MAX_PLAYS_PER_HOUR = 12
+MAX_PLAYS_PER_DAY = 100
 NIGHT_START_IST = 1
 NIGHT_END_IST = 7
 CONSECUTIVE_FAIL_PAUSE = 6
@@ -401,17 +401,17 @@ def make_consistent_stats(rng, ceiling, learned):
     target_mid = rng.uniform(target_lo, target_hi)
 
     for _ in range(500):
-        scoops = rng.randint(20, 55)
-        golds = rng.randint(1, 6)
-        serves = rng.randint(1, 5)
+        scoops = rng.randint(30, 90)
+        golds = rng.randint(3, 12)
+        serves = rng.randint(5, 15)
         coal = rng.randint(0, 3)
         misses = rng.randint(2, 9)
-        top_streak = rng.randint(5, min(40, scoops + golds))
+        top_streak = rng.randint(10, min(60, scoops + golds))
 
         base = scoops + 2 * golds + 10 * serves - 1.5 * coal
         derived = round(k * base, 2)
 
-        if target_lo <= derived <= ceiling:
+        if target_lo <= derived <= target_hi:
             if top_streak > scoops + golds:
                 top_streak = scoops + golds
             return {
@@ -420,15 +420,16 @@ def make_consistent_stats(rng, ceiling, learned):
                 "top_streak": top_streak, "misses": misses,
             }
 
-    scoops = max(10, min(55, int(target_mid / max(k, 0.5) / 1.3)))
-    golds = max(1, scoops // 12)
-    serves = max(1, scoops // 10)
+    base_target = target_mid / max(k, 0.5)
+    serves = max(5, int(base_target * 0.10))
+    scoops = max(30, int(base_target * 0.55))
+    golds = max(3, int(base_target * 0.08))
     coal = 2
     base = scoops + 2 * golds + 10 * serves - 1.5 * coal
     return {
         "score": round(k * base, 2), "scoops": scoops, "golds": golds,
         "coal_hits": coal, "serves": serves,
-        "top_streak": min(scoops + golds, rng.randint(8, 25)),
+        "top_streak": min(scoops + golds, rng.randint(15, 45)),
         "misses": rng.randint(2, 8),
     }
 
@@ -463,7 +464,7 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
     consecutive_score_rejects = 0
     learned = {"k": 1.0, "sample_count": 0, "targets": []}
 
-    while not stop_ev.is_set():
+    while not stop_ev.is_set() and not _STOP.is_set():
         acct = db["accounts"].get(phone)
         if not acct or not acct.get("token") or acct.get("needs_relogin"):
             break
@@ -473,14 +474,14 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
         if in_night_window():
             sleep_s = seconds_until_morning()
             _status(f"night sleep {fmt_hms(sleep_s)}")
-            if stop_ev.wait(sleep_s):
+            if stop_ev.wait(sleep_s) or _STOP.is_set():
                 break
             continue
 
         wait_cap, cap_reason = client_side_play_cap(acct)
         if wait_cap > 0:
             _status(f"client cap: {cap_reason}")
-            if stop_ev.wait(wait_cap):
+            if stop_ev.wait(wait_cap) or _STOP.is_set():
                 break
             continue
 
@@ -793,6 +794,7 @@ def run_bot_mode(db, args):
     runners = {}
     live_status = {}
     user_state = {}
+    bot_running = {"on": True}
 
     def is_owner(uid):
         owner = db.get("owner_chat_id", 0)
@@ -804,6 +806,8 @@ def run_bot_mode(db, args):
         return uid == owner
 
     def ensure_runner(phone):
+        if not bot_running["on"]:
+            return
         if phone in runners and runners[phone][1].is_alive():
             return
         ev = threading.Event()
@@ -822,6 +826,21 @@ def run_bot_mode(db, args):
         runners[phone] = (ev, t)
         t.start()
 
+    def stop_all_runners():
+        bot_running["on"] = False
+        for ph, (ev, t) in list(runners.items()):
+            ev.set()
+        for ph, (ev, t) in list(runners.items()):
+            t.join(timeout=5)
+            live_status[ph] = "STOPPED"
+        runners.clear()
+
+    def start_all_runners():
+        bot_running["on"] = True
+        for ph, acct in list(db["accounts"].items()):
+            if acct.get("token") and not acct.get("needs_relogin"):
+                ensure_runner(ph)
+
     for ph, acct in list(db["accounts"].items()):
         if acct.get("token") and not acct.get("needs_relogin"):
             ensure_runner(ph)
@@ -829,7 +848,8 @@ def run_bot_mode(db, args):
     def panel_text():
         if not db["accounts"]:
             return "<b>Santa Catch Auto</b>\n\nNo accounts. Tap Add Account."
-        lines = ["<b>Santa Catch Auto</b>\n"]
+        status_head = "🟢 RUNNING" if bot_running["on"] else "🔴 STOPPED"
+        lines = [f"<b>Santa Catch Auto</b> — {status_head}\n"]
         for ph, a in db["accounts"].items():
             st = live_status.get(ph, "starting…")
             if a.get("needs_relogin"):
@@ -855,6 +875,10 @@ def run_bot_mode(db, args):
             InlineKeyboardButton("Refresh", callback_data="refresh"),
             InlineKeyboardButton("Leaderboard", callback_data="lb"),
         ]]
+        if bot_running["on"]:
+            rows.append([InlineKeyboardButton("🔴 Stop All", callback_data="stop_all")])
+        else:
+            rows.append([InlineKeyboardButton("🟢 Start All", callback_data="start_all")])
         for ph, a in db["accounts"].items():
             if a.get("needs_relogin"):
                 rows.append([InlineKeyboardButton(f"Relogin {ph}", callback_data=f"relogin:{ph}")])
@@ -866,6 +890,20 @@ def run_bot_mode(db, args):
             return
         await update.message.reply_text(panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_kb())
 
+    async def cmd_stop(update, context):
+        if not is_owner(update.effective_user.id):
+            await update.message.reply_text("not authorized")
+            return
+        stop_all_runners()
+        await update.message.reply_text("🔴 All runners stopped.", parse_mode=ParseMode.HTML, reply_markup=panel_kb())
+
+    async def cmd_resume(update, context):
+        if not is_owner(update.effective_user.id):
+            await update.message.reply_text("not authorized")
+            return
+        start_all_runners()
+        await update.message.reply_text("🟢 All runners started.", parse_mode=ParseMode.HTML, reply_markup=panel_kb())
+
     async def on_cb(update, context):
         q = update.callback_query
         if not is_owner(q.from_user.id):
@@ -876,6 +914,20 @@ def run_bot_mode(db, args):
 
         if data == "refresh":
             await q.answer("refreshed")
+            try:
+                await q.message.edit_text(panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_kb())
+            except Exception:
+                pass
+        elif data == "stop_all":
+            stop_all_runners()
+            await q.answer("stopped all")
+            try:
+                await q.message.edit_text(panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_kb())
+            except Exception:
+                pass
+        elif data == "start_all":
+            start_all_runners()
+            await q.answer("started all")
             try:
                 await q.message.edit_text(panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_kb())
             except Exception:
@@ -999,6 +1051,8 @@ def run_bot_mode(db, args):
 
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("stop", cmd_stop))
+    app.add_handler(CommandHandler("resume", cmd_resume))
     app.add_handler(CallbackQueryHandler(on_cb))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     log.info("Telegram bot running")
