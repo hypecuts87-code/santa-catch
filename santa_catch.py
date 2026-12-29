@@ -42,7 +42,7 @@ OTP_RE = re.compile(r"^\d{4}$")
 
 MIN_SCORE = 100
 MAX_SCORE = 520
-DEFAULT_CEILING = 400
+DEFAULT_CEILING = 500
 MAX_PLAYS_PER_HOUR = 8
 MAX_PLAYS_PER_DAY = 70
 NIGHT_START_IST = 1
@@ -396,9 +396,9 @@ def learn_pattern(acct):
 
 def make_consistent_stats(rng, ceiling, learned):
     k = learned.get("k", 1.0)
-    target_lo = MIN_SCORE
-    target_hi = ceiling
-    target_mid = rng.uniform(target_lo * 1.05, target_hi * 0.95)
+    target_lo = max(MIN_SCORE, ceiling * 0.80)
+    target_hi = min(MAX_SCORE, ceiling * 0.99)
+    target_mid = rng.uniform(target_lo, target_hi)
 
     for _ in range(500):
         scoops = rng.randint(20, 55)
@@ -411,7 +411,7 @@ def make_consistent_stats(rng, ceiling, learned):
         base = scoops + 2 * golds + 10 * serves - 1.5 * coal
         derived = round(k * base, 2)
 
-        if target_lo <= derived <= target_hi:
+        if target_lo <= derived <= ceiling:
             if top_streak > scoops + golds:
                 top_streak = scoops + golds
             return {
