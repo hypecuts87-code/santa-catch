@@ -40,7 +40,7 @@ PHONE_RE = re.compile(r"^[6-9]\d{9}$")
 OTP_RE = re.compile(r"^\d{4}$")
 
 MIN_SCORE = 100
-MAX_SCORE = 1000
+MAX_SCORE = 2000
 DEFAULT_CEILING = 400
 MAX_PLAYS_PER_HOUR = 15
 MAX_PLAYS_PER_DAY = 200
@@ -627,7 +627,7 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
                 a["score_history"] = hist[-SCORE_HISTORY_LEN:]
                 a["max_accepted_score"] = max(a.get("max_accepted_score", 0.0), body["score"])
                 cur_ceil = float(a.get("score_ceiling", DEFAULT_CEILING))
-                a["score_ceiling"] = min(float(MAX_SCORE), max(cur_ceil * 1.08, body["score"] * 1.05))
+                a["score_ceiling"] = min(float(MAX_SCORE), max(cur_ceil * 1.15, body["score"] * 1.10))
             update_account(db, phone, _upd_ok)
 
             _status(
@@ -1237,14 +1237,15 @@ def _install_signals():
 def main():
     parser = argparse.ArgumentParser(description="Santa Catch auto-farmer")
     parser.add_argument("--mode", choices=["cli", "bot"], default=None)
-    parser.add_argument("--max-score", type=float, default=DEFAULT_CEILING)
+    parser.add_argument("--max-score", type=float, default=None)
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--no-http", action="store_true")
     parser.add_argument("--verbose", "-v", action="store_true")
     args = parser.parse_args()
 
     global MAX_SCORE
-    MAX_SCORE = args.max_score
+    if args.max_score is not None:
+        MAX_SCORE = float(args.max_score)
 
     setup_logging(args.verbose)
     _install_signals()
