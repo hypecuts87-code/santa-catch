@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
 santa_catch.py — Santa Catch auto-farmer, Render-ready.
-Token comes from BOT_TOKEN env var. Never hardcoded.
 """
 import argparse
 import datetime as dt
@@ -398,7 +397,7 @@ def make_consistent_stats(rng, ceiling, learned):
     k = learned.get("k", 1.0) or 1.0
     if k <= 0:
         k = 1.0
-    ceiling = max(float(MIN_SCORE) + 20.0, float(ceiling))
+    ceiling = max(float(MIN_SCORE) + 20.0, min(float(MAX_SCORE), float(ceiling)))
     target_lo = max(float(MIN_SCORE), ceiling * 0.85)
     target_hi = max(target_lo + 10.0, ceiling)
 
@@ -408,11 +407,12 @@ def make_consistent_stats(rng, ceiling, learned):
         serves_max = max(1, int(base_target / 10))
         serves = rng.randint(1, serves_max)
         rem = base_target - 10 * serves
-        coal = rng.randint(0, min(2, max(0, int(rem / 20))))
+        coal_max = min(2, max(0, int(rem / 20)))
+        coal = rng.randint(0, coal_max)
         rem2 = rem + 1.5 * coal
         golds = 0
         if rem2 > 3.0 and rng.random() < 0.5:
-            golds = rng.randint(0, int(rem2 / 3))
+            golds = rng.randint(0, max(1, int(rem2 / 3)))
         scoops = max(1, int(round(rem2 - 2 * golds)))
         base = scoops + 2 * golds + 10 * serves - 1.5 * coal
         derived = round(k * base, 2)
@@ -433,6 +433,23 @@ def make_consistent_stats(rng, ceiling, learned):
         "coal_hits": 0, "serves": 1,
         "top_streak": 1, "misses": 2,
     }
+
+
+LB_PATHS = ["leaderboard/", "leaderboard", "winners/", "winners",
+            "games/santa-catch/leaderboard/", "games/santa-catch/winners/",
+            "santa-catch/leaderboard/"]
+
+
+def probe_leaderboard(client):
+    for path in LB_PATHS:
+        try:
+            r = client.call(path, method="GET", retries=0)
+            if r.get("success") and r.get("data"):
+                log.info("leaderboard endpoint found at '%s'", path)
+                return path, r["data"]
+        except Exception:
+            pass
+    return None, None
     
 
 def run_account_loop(phone, db, stop_ev, on_status=None):
@@ -441,6 +458,7 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
     def _status(msg):
         if on_status:
             on_status(phone, msg)
+        log.info("[%s] %s", phone, msg)
 
     home_backoff = 10
     start_backoff = 10
@@ -609,7 +627,8 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
 
             _status(
                 f"play #{db['accounts'][phone].get('plays_done', 0)} | "
-                f"score {body['score']:.0f} -> +{pts_add:.0f} pts | bal {bal + pts_add:,.0f} | ceil→{db['accounts'][phone].get('score_ceiling', 0):.0f}"
+                f"score {body['score']:.0f} -> +{pts_add:.0f} pts | bal {bal + pts_add:,.0f} | "
+                f"ceil→{db['accounts'][phone].get('score_ceiling', 0):.0f}"
             )
         else:
             code = resp.get("code")
@@ -840,10 +859,13 @@ def run_bot_mode(db, args):
                 run_account_loop(phone, db, ev, lambda p, m: live_status.__setitem__(p, m))
             except Exception:
                 log.exception("runner crash for %s", phone)
+                live_status[phone] = "crash — see logs"
             finally:
                 acct2 = db["accounts"].get(phone)
                 if acct2 and acct2.get("needs_relogin"):
                     live_status[phone] = "NEEDS RELOGIN"
+                elif acct2 and not acct2.get("enabled", True):
+                    live_status[phone] = "🔴 stopped"
                 else:
                     live_status[phone] = "stopped"
 
@@ -965,6 +987,13 @@ def run_bot_mode(db, args):
         repair_runners()
         await send_panel(update.message)
 
+    async def cmd_accounts(update, context):
+        if not is_owner(update.effective_user.id):
+            await update.message.reply_text("not authorized")
+            return
+        repair_runners()
+        await send_panel(update.message)
+
     async def cmd_stop(update, context):
         if not is_owner(update.effective_user.id):
             await update.message.reply_text("not authorized")
@@ -978,13 +1007,6 @@ def run_bot_mode(db, args):
             return
         start_all_runners()
         await update.message.reply_text("🟢 All runners started.", reply_markup=panel_kb())
-
-    async def cmd_accounts(update, context):
-        if not is_owner(update.effective_user.id):
-            await update.message.reply_text("not authorized")
-            return
-        repair_runners()
-        await send_panel(update.message)
 
     async def on_cb(update, context):
         q = update.callback_query
@@ -1162,15 +1184,39 @@ def run_bot_mode(db, args):
             await update.message.reply_text(
                 f"Relogin ok for {st['phone']}", reply_markup=panel_kb())
 
-    app = Application.builder().token(token).build()
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("accounts", cmd_accounts))
-    app.add_handler(CommandHandler("stop", cmd_stop))
-    app.add_handler(CommandHandler("resume", cmd_resume))
-    app.add_handler(CallbackQueryHandler(on_cb))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    log.info("Telegram bot running")
-    app.run_polling(drop_pending_updates=True)
+    async def on_error(update, context):
+        log.warning("bot handler error: %s", context.error)
+
+    log.info("Telegram bot starting…")
+    while not _STOP.is_set():
+        try:
+            app = Application.builder().token(token).build()
+            app.add_handler(CommandHandler("start", cmd_start))
+            app.add_handler(CommandHandler("accounts", cmd_accounts))
+            app.add_handler(CommandHandler("stop", cmd_stop))
+            app.add_handler(CommandHandler("resume", cmd_resume))
+            app.add_handler(CallbackQueryHandler(on_cb))
+            app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+            app.add_error_handler(on_error)
+            log.info("Telegram bot polling…")
+            app.run_polling(
+                drop_pending_updates=True,
+                read_timeout=30,
+                write_timeout=30,
+                connect_timeout=30,
+                pool_timeout=30,
+            )
+            if _STOP.is_set():
+                break
+            log.warning("polling returned without stop — retrying in 5s")
+            time.sleep(5)
+        except KeyboardInterrupt:
+            log.info("KeyboardInterrupt — bot exiting")
+            break
+        except Exception as e:
+            log.exception("bot polling crashed: %s — retrying in 5s", e)
+            time.sleep(5)
+    log.info("Telegram bot stopped")
 
 
 def _install_signals():
@@ -1213,4 +1259,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
