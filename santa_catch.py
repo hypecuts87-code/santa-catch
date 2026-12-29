@@ -114,8 +114,6 @@ def get_acct_lock(phone):
         return _ACCT_MUTEX[phone]
 
 
-# ---------- Upstash ----------
-
 def _redis_post(cmd_list):
     if not (UPSTASH_URL and UPSTASH_TOKEN):
         return None
@@ -133,8 +131,6 @@ def _redis_post(cmd_list):
         log.warning("upstash %s failed: %s", cmd_list[0], e)
         return None
 
-
-# ---------- DB ----------
 
 def _default_db():
     return {"bot_token": "", "owner_chat_id": 0, "accounts": {}, "proxy_health": {}}
@@ -193,8 +189,6 @@ def hour_key():
     return now_ist().strftime("%Y-%m-%d-%H")
 
 
-# ---------- Proxy ----------
-
 def load_proxies():
     if not PROXY_PATH.exists():
         return []
@@ -242,8 +236,6 @@ def mark_proxy_ok(db, proxy):
             h[proxy] = max(0, h[proxy] - 1)
             save_db(db)
 
-
-# ---------- HTTP ----------
 
 class ApiClient:
     def __init__(self, device_id, ua, token="", proxy="", db=None):
@@ -306,8 +298,6 @@ class ApiClient:
         return last or {"success": False, "code": "unknown", "message": "max retries"}
 
 
-# ---------- Health server ----------
-
 class _HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
@@ -337,8 +327,6 @@ def start_health_server(port):
     t.start()
     return srv
 
-
-# ---------- Cooldown ----------
 
 def compute_wait_seconds(sc):
     now = now_utc()
@@ -384,8 +372,6 @@ def client_side_play_cap(acct):
         return max(60, (tomorrow - n).total_seconds()), f"client daily cap {plays_d}/{MAX_PLAYS_PER_DAY}"
     return 0, ""
 
-
-# ---------- Scoring ----------
 
 def learn_pattern(acct):
     hist = [h for h in (acct.get("score_history") or []) if h.get("accepted")]
@@ -447,8 +433,6 @@ def make_consistent_stats(rng, ceiling, learned):
     }
 
 
-# ---------- Leaderboard ----------
-
 LB_PATHS = ["leaderboard/", "leaderboard", "winners/", "winners",
             "games/santa-catch/leaderboard/", "games/santa-catch/winners/",
             "santa-catch/leaderboard/"]
@@ -464,9 +448,7 @@ def probe_leaderboard(client):
         except Exception:
             pass
     return None, None
-
-
-# ---------- Runner ----------
+    
 
 def run_account_loop(phone, db, stop_ev, on_status=None):
     rng = random.Random()
@@ -601,7 +583,7 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
             body["device_id"] = acct["device_id"]
 
             log.debug("sending stats: %s", body)
-                        resp = client.call("games/santa-catch/play/", method="POST", body=body)
+            resp = client.call("games/santa-catch/play/", method="POST", body=body)
             ts = now_iso()
 
         if resp.get("success"):
@@ -675,9 +657,7 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
 
         if stop_ev.wait(random.uniform(3.0, 8.0)):
             break
-
-
-# ---------- Login ----------
+            
 
 def _pick_ua(rng=None):
     return (rng or random).choice(UA_POOL)
@@ -712,8 +692,6 @@ def login_new_account(phone, db):
         return None, None, None
     return v["data"]["token"], dev, ua
 
-
-# ---------- CLI ----------
 
 def add_account_interactive(db):
     phone = input("10-digit WhatsApp number: ").strip()
@@ -784,8 +762,6 @@ def run_cli_mode(db, args):
         for t in threads.values():
             t.join(timeout=5)
 
-
-# ---------- Bot ----------
 
 def run_bot_mode(db, args):
     if not args.no_http:
@@ -1053,8 +1029,6 @@ def _finalize_login(phone, token, device_id, ua, db):
     update_account(db, phone, _upd)
 
 
-# ---------- Main ----------
-
 def _install_signals():
     def _h(sig, frame):
         log.info("signal %s, stopping", sig)
@@ -1094,4 +1068,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main() 
+    main()
