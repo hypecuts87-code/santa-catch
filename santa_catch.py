@@ -42,7 +42,7 @@ OTP_RE = re.compile(r"^\d{4}$")
 
 MIN_SCORE = 100
 MAX_SCORE = 520
-DEFAULT_CEILING = 400
+DEFAULT_CEILING = 520
 MAX_PLAYS_PER_HOUR = 12
 MAX_PLAYS_PER_DAY = 100
 NIGHT_START_IST = 1
@@ -396,17 +396,17 @@ def learn_pattern(acct):
 
 def make_consistent_stats(rng, ceiling, learned):
     k = learned.get("k", 1.0)
-    target_lo = max(MIN_SCORE, ceiling * 0.80)
+    target_lo = max(MIN_SCORE, ceiling * 0.88)
     target_hi = min(MAX_SCORE, ceiling * 0.99)
     target_mid = rng.uniform(target_lo, target_hi)
 
     for _ in range(500):
-        scoops = rng.randint(30, 90)
-        golds = rng.randint(3, 12)
-        serves = rng.randint(5, 15)
-        coal = rng.randint(0, 3)
+        scoops = rng.randint(40, 110)
+        golds = rng.randint(5, 15)
+        serves = rng.randint(8, 18)
+        coal = rng.randint(0, 2)
         misses = rng.randint(2, 9)
-        top_streak = rng.randint(10, min(60, scoops + golds))
+        top_streak = rng.randint(15, min(80, scoops + golds))
 
         base = scoops + 2 * golds + 10 * serves - 1.5 * coal
         derived = round(k * base, 2)
@@ -420,16 +420,16 @@ def make_consistent_stats(rng, ceiling, learned):
                 "top_streak": top_streak, "misses": misses,
             }
 
-    base_target = target_mid / max(k, 0.5)
-    serves = max(5, int(base_target * 0.10))
-    scoops = max(30, int(base_target * 0.55))
-    golds = max(3, int(base_target * 0.08))
-    coal = 2
+    base_target = target_hi / max(k, 0.5)
+    serves = max(8, int(base_target * 0.12))
+    scoops = max(40, int(base_target * 0.55))
+    golds = max(5, int(base_target * 0.10))
+    coal = 1
     base = scoops + 2 * golds + 10 * serves - 1.5 * coal
     return {
         "score": round(k * base, 2), "scoops": scoops, "golds": golds,
         "coal_hits": coal, "serves": serves,
-        "top_streak": min(scoops + golds, rng.randint(15, 45)),
+        "top_streak": min(scoops + golds, rng.randint(20, 60)),
         "misses": rng.randint(2, 8),
     }
 
@@ -467,6 +467,8 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
     while not stop_ev.is_set() and not _STOP.is_set():
         acct = db["accounts"].get(phone)
         if not acct or not acct.get("token") or acct.get("needs_relogin"):
+            break
+        if not acct.get("enabled", True):
             break
 
         learned = learn_pattern(acct)
@@ -718,6 +720,7 @@ def add_account_interactive(db):
             "score_ceiling": DEFAULT_CEILING, "needs_relogin": False,
             "created_at": now_iso(), "plays_this_hour": 0, "plays_today": 0,
             "hour_key": hour_key(), "day_key": day_key(),
+            "enabled": True,
         })
     update_account(db, phone, _upd)
     print(f"login ok | bal {bal:,.0f} pts | Rs {rs:,.2f} | proxy: {proxy or 'direct'}")
@@ -729,7 +732,7 @@ def run_cli_mode(db, args):
     evs = {}
 
     def start(ph):
-        if ph in threads:
+        if ph in threads and threads[ph].is_alive():
             return
         ev = threading.Event()
         evs[ph] = ev
@@ -742,7 +745,7 @@ def run_cli_mode(db, args):
         t.start()
 
     for ph, acct in db["accounts"].items():
-        if acct.get("token") and not acct.get("needs_relogin"):
+        if acct.get("token") and not acct.get("needs_relogin") and acct.get("enabled", True):
             start(ph)
 
     if not threads:
@@ -763,6 +766,31 @@ def run_cli_mode(db, args):
         for t in threads.values():
             t.join(timeout=5)
 
+
+def _finalize_login(phone, token, device_id, ua, db):
+    proxy = pick_proxy_for_account(db, phone)
+    client = ApiClient(device_id, ua, token=token, proxy=proxy, db=db)
+    home = client.call("home/")
+    bal = rs = 0.0
+    if home.get("success"):
+        bal = float(home["data"]["points"]["balance"] or 0)
+        rs = float(home["data"]["points"]["value_rupees"] or 0)
+
+    def _upd(a):
+        a.update({
+            "phone": phone, "token": token, "device_id": device_id, "ua": ua,
+            "balance": bal, "rs": rs, "needs_relogin": False,
+            "plays_this_hour": a.get("plays_this_hour", 0),
+            "plays_today": a.get("plays_today", 0),
+            "hour_key": a.get("hour_key", hour_key()),
+            "day_key": a.get("day_key", day_key()),
+            "enabled": a.get("enabled", True),
+        })
+        a.setdefault("score_ceiling", DEFAULT_CEILING)
+        a.setdefault("plays_done", 0)
+        a.setdefault("created_at", now_iso())
+    update_account(db, phone, _upd)
+    
 
 def run_bot_mode(db, args):
     if not args.no_http:
@@ -821,13 +849,36 @@ def run_bot_mode(db, args):
                 acct = db["accounts"].get(phone)
                 if acct and acct.get("needs_relogin"):
                     live_status[phone] = "NEEDS RELOGIN"
+                elif acct and not acct.get("enabled", True):
+                    live_status[phone] = "STOPPED"
+                else:
+                    live_status[phone] = "STOPPED"
 
         t = threading.Thread(target=_wrapper, daemon=True)
         runners[phone] = (ev, t)
         t.start()
 
+    def stop_runner(phone):
+        update_account(db, phone, lambda a: a.update({"enabled": False}))
+        r = runners.pop(phone, None)
+        if r:
+            ev, t = r
+            ev.set()
+            t.join(timeout=5)
+        live_status[phone] = "STOPPED"
+
+    def start_runner(phone):
+        acct = db["accounts"].get(phone)
+        if not acct or not acct.get("token") or acct.get("needs_relogin"):
+            return False
+        update_account(db, phone, lambda a: a.update({"enabled": True}))
+        ensure_runner(phone)
+        return True
+
     def stop_all_runners():
         bot_running["on"] = False
+        for ph in list(db["accounts"].keys()):
+            update_account(db, ph, lambda a: a.update({"enabled": False}))
         for ph, (ev, t) in list(runners.items()):
             ev.set()
         for ph, (ev, t) in list(runners.items()):
@@ -839,10 +890,11 @@ def run_bot_mode(db, args):
         bot_running["on"] = True
         for ph, acct in list(db["accounts"].items()):
             if acct.get("token") and not acct.get("needs_relogin"):
+                update_account(db, ph, lambda a: a.update({"enabled": True}))
                 ensure_runner(ph)
 
     for ph, acct in list(db["accounts"].items()):
-        if acct.get("token") and not acct.get("needs_relogin"):
+        if acct.get("token") and not acct.get("needs_relogin") and acct.get("enabled", True):
             ensure_runner(ph)
 
     def panel_text():
@@ -854,6 +906,8 @@ def run_bot_mode(db, args):
             st = live_status.get(ph, "starting…")
             if a.get("needs_relogin"):
                 st = "<b>NEEDS RELOGIN</b>"
+            elif not a.get("enabled", True):
+                st = "🔴 STOPPED"
             plays = a.get("plays_done", 0)
             ceil = a.get("score_ceiling", DEFAULT_CEILING)
             proxy = a.get("proxy") or "direct"
@@ -882,6 +936,11 @@ def run_bot_mode(db, args):
         for ph, a in db["accounts"].items():
             if a.get("needs_relogin"):
                 rows.append([InlineKeyboardButton(f"Relogin {ph}", callback_data=f"relogin:{ph}")])
+            else:
+                if a.get("enabled", True):
+                    rows.append([InlineKeyboardButton(f"🔴 Stop {ph}", callback_data=f"stop:{ph}")])
+                else:
+                    rows.append([InlineKeyboardButton(f"🟢 Start {ph}", callback_data=f"start:{ph}")])
         return InlineKeyboardMarkup(rows)
 
     async def cmd_start(update, context):
@@ -928,6 +987,22 @@ def run_bot_mode(db, args):
         elif data == "start_all":
             start_all_runners()
             await q.answer("started all")
+            try:
+                await q.message.edit_text(panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_kb())
+            except Exception:
+                pass
+        elif data.startswith("stop:"):
+            ph = data.split(":", 1)[1]
+            stop_runner(ph)
+            await q.answer(f"stopped {ph}")
+            try:
+                await q.message.edit_text(panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_kb())
+            except Exception:
+                pass
+        elif data.startswith("start:"):
+            ph = data.split(":", 1)[1]
+            ok = start_runner(ph)
+            await q.answer(f"started {ph}" if ok else "needs relogin")
             try:
                 await q.message.edit_text(panel_text(), parse_mode=ParseMode.HTML, reply_markup=panel_kb())
             except Exception:
@@ -1042,6 +1117,7 @@ def run_bot_mode(db, args):
                 a["device_id"] = st["dev"]
                 a["ua"] = st["ua"]
                 a["needs_relogin"] = False
+                a["enabled"] = True
             update_account(db, st["phone"], _upd)
             user_state.pop(uid, None)
             ensure_runner(st["phone"])
@@ -1057,30 +1133,6 @@ def run_bot_mode(db, args):
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     log.info("Telegram bot running")
     app.run_polling(drop_pending_updates=True)
-
-
-def _finalize_login(phone, token, device_id, ua, db):
-    proxy = pick_proxy_for_account(db, phone)
-    client = ApiClient(device_id, ua, token=token, proxy=proxy, db=db)
-    home = client.call("home/")
-    bal = rs = 0.0
-    if home.get("success"):
-        bal = float(home["data"]["points"]["balance"] or 0)
-        rs = float(home["data"]["points"]["value_rupees"] or 0)
-
-    def _upd(a):
-        a.update({
-            "phone": phone, "token": token, "device_id": device_id, "ua": ua,
-            "balance": bal, "rs": rs, "needs_relogin": False,
-            "plays_this_hour": a.get("plays_this_hour", 0),
-            "plays_today": a.get("plays_today", 0),
-            "hour_key": a.get("hour_key", hour_key()),
-            "day_key": a.get("day_key", day_key()),
-        })
-        a.setdefault("score_ceiling", DEFAULT_CEILING)
-        a.setdefault("plays_done", 0)
-        a.setdefault("created_at", now_iso())
-    update_account(db, phone, _upd)
 
 
 def _install_signals():
