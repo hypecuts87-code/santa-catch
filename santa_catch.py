@@ -599,9 +599,10 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
             body = make_consistent_stats(rng, ceiling, learned)
             body["session"] = session
             body["device_id"] = acct["device_id"]
-    log.debug("sending stats: %s", body)
-    resp = client.call("games/santa-catch/play/", method="POST", body=body)
-    ts = now_iso()
+            log.debug("sending stats: %s", body)
+            resp = client.call("games/santa-catch/play/", 
+    method="POST", body=body)
+            ts = now_iso()
 if resp.get("success"):
             pd = resp["data"]
             pts_add = float(pd.get("points") or 0.0)
