@@ -643,7 +643,6 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
                 a["score_history"] = hist[-SCORE_HISTORY_LEN:]
                 a["max_accepted_score"] = max(a.get("max_accepted_score", 0.0), body["score"])
                 cur_ceil = float(a.get("score_ceiling", DEFAULT_CEILING))
-                # aggressive climb: +12% per accept, capped at MAX_SCORE
                 a["score_ceiling"] = min(float(MAX_SCORE), max(cur_ceil * 1.12, body["score"] * 1.10))
             update_account(db, phone, _upd_ok)
 
@@ -667,7 +666,6 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
                 a["score_history"] = hist[-SCORE_HISTORY_LEN:]
                 if code in SCORE_REJECT_CODES:
                     cur = float(a.get("score_ceiling", DEFAULT_CEILING))
-                    # small backoff so we re-climb quickly
                     a["score_ceiling"] = max(float(DEFAULT_CEILING) * 0.9, cur * 0.92)
             update_account(db, phone, _upd_fail)
 
@@ -837,6 +835,7 @@ def run_bot_mode(db, args):
 
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     from telegram.constants import ParseMode
+    from telegram.request import HTTPXRequest
     from telegram.ext import (
         Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters,
     )
@@ -1214,7 +1213,13 @@ def run_bot_mode(db, args):
     log.info("Telegram bot starting…")
     while not _STOP.is_set():
         try:
-            app = Application.builder().token(token).build()
+            req = HTTPXRequest(
+                read_timeout=30,
+                write_timeout=30,
+                connect_timeout=30,
+                pool_timeout=30,
+            )
+            app = Application.builder().token(token).request(req).get_updates_request(req).build()
             app.add_handler(CommandHandler("start", cmd_start))
             app.add_handler(CommandHandler("accounts", cmd_accounts))
             app.add_handler(CommandHandler("stop", cmd_stop))
@@ -1223,13 +1228,7 @@ def run_bot_mode(db, args):
             app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
             app.add_error_handler(on_error)
             log.info("Telegram bot polling…")
-            app.run_polling(
-                drop_pending_updates=True,
-                read_timeout=30,
-                write_timeout=30,
-                connect_timeout=30,
-                pool_timeout=30,
-            )
+            app.run_polling(drop_pending_updates=True)
             if _STOP.is_set():
                 break
             log.warning("polling returned without stop — retrying in 5s")
