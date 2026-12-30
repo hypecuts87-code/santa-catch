@@ -42,10 +42,11 @@ OTP_RE = re.compile(r"^\d{4}$")
 MIN_SCORE = 100
 MAX_SCORE = 5000
 DEFAULT_CEILING = 400
-MAX_PLAYS_PER_HOUR = 15
-MAX_PLAYS_PER_DAY = 200
-NIGHT_START_IST = 2
-NIGHT_END_IST = 6
+MAX_PLAYS_PER_HOUR = 12
+MAX_PLAYS_PER_DAY = 260
+# night sleep disabled (0 <= hour < 0 always false)
+NIGHT_START_IST = 0
+NIGHT_END_IST = 0
 CONSECUTIVE_FAIL_PAUSE = 8
 PAUSE_DURATION_SEC = 1800
 OTP_MIN_INTERVAL_SEC = 60
@@ -99,7 +100,7 @@ def in_night_window():
 
 def seconds_until_morning():
     n = now_ist()
-    target = n.replace(hour=NIGHT_END_IST, minute=random.randint(0, 25),
+    target = n.replace(hour=max(1, NIGHT_END_IST), minute=random.randint(0, 25),
                        second=random.randint(0, 59), microsecond=0)
     if target <= n:
         target += dt.timedelta(days=1)
@@ -393,29 +394,70 @@ def learn_pattern(acct):
     }
 
 
-def make_consistent_stats(rng, ceiling, learned, seconds=30, rate=5.0, gold_ratio=0.10):
-    """
-    Adaptive simulation based on server's flat scoring:
-      score = scoops + 2*golds + 10*serves
-      serves = non_serve // 4
-    `rate` = non-serve catches per second (scoops+golds).
-    """
-    rate = max(1.0, min(60.0, float(rate)))
-    gold_ratio = max(0.01, min(0.30, float(gold_ratio)))
-    eff_rate = rate * rng.uniform(0.90, 1.0)
-    non_serve = max(1, int(round(seconds * eff_rate)))
-    golds = max(0, int(round(non_serve * gold_ratio)))
-    scoops = non_serve - golds
-    serves = non_serve // 4
-    score = round(scoops + 2.0 * golds + 10.0 * serves, 2)
+def _calc_score(scoops, golds, serves, coal):
+    return round(scoops + 2.0 * golds + 10.0 * serves - 1.5 * coal, 2)
+
+
+def make_consistent_stats(rng, ceiling, learned):
+    k = learned.get("k", 1.0) or 1.0
+    if k <= 0.1:
+        k = 1.0
+    ceiling = max(float(MIN_SCORE) + 20.0, min(float(MAX_SCORE), float(ceiling)))
+    target_lo = ceiling * 0.88
+    target_hi = ceiling * 0.98
+    target = rng.uniform(target_lo, target_hi)
+
+    est_total = max(30, int(target / (3.5 * k)))
+
+    for _ in range(250):
+        total = est_total + rng.randint(-25, 25)
+        if total < 20:
+            total = 20
+        serves = max(1, int(total * rng.uniform(0.15, 0.35)))
+        non = total - serves
+        golds = int(non * rng.uniform(0.15, 0.30))
+        scoops = non - golds
+        if scoops < 5:
+            continue
+        misses = rng.randint(2, 10)
+        coal = rng.randint(0, min(3, misses))
+        base = _calc_score(scoops, golds, serves, coal)
+        derived = round(k * base, 2)
+        if target_lo <= derived <= target_hi:
+            avg = max(1, total // (misses + 1))
+            top_lo = max(1, avg)
+            top_hi = max(top_lo + 1, avg * 3)
+            top_hi = min(total - misses, top_hi) if total > misses else top_lo
+            if top_hi < top_lo:
+                top_hi = top_lo
+            top_streak = rng.randint(top_lo, top_hi)
+            return {
+                "score": derived,
+                "scoops": scoops,
+                "golds": golds,
+                "coal_hits": coal,
+                "serves": serves,
+                "top_streak": top_streak,
+                "misses": misses,
+            }
+
+    serves = max(1, int(round(target / (10.0 * k))))
+    non = max(20, serves)
+    golds = int(non * 0.20)
+    scoops = non - golds
+    misses = 3
+    coal = 1
+    base = _calc_score(scoops, golds, serves, coal)
+    total = serves + scoops + golds
+    top_streak = max(1, total // (misses + 1))
     return {
-        "score": score,
+        "score": round(k * base, 2),
         "scoops": scoops,
         "golds": golds,
-        "coal_hits": 0,
+        "coal_hits": coal,
         "serves": serves,
-        "top_streak": non_serve + serves,
-        "misses": 0,
+        "top_streak": top_streak,
+        "misses": misses,
     }
 
 
@@ -574,12 +616,15 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
             if stop_ev.wait(play_wait):
                 break
 
-            rate = float(acct.get("rate", 5.0))
-            gold_ratio = float(acct.get("gold_ratio", 0.10))
-            body = make_consistent_stats(
-                rng, float(acct.get("score_ceiling", DEFAULT_CEILING)), learned,
-                seconds=seconds, rate=rate, gold_ratio=gold_ratio,
-            )
+            ceiling = float(acct.get("score_ceiling", DEFAULT_CEILING))
+            if acct.get("force_safe"):
+                body = {
+                    "score": 285.0, "scoops": 30, "golds": 4,
+                    "coal_hits": 2, "serves": 25, "top_streak": 10, "misses": 5,
+                }
+                update_account(db, phone, lambda a: a.update({"force_safe": False}))
+            else:
+                body = make_consistent_stats(rng, ceiling, learned)
             body["session"] = session
             body["device_id"] = acct["device_id"]
 
@@ -613,21 +658,14 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
                 })
                 a["score_history"] = hist[-SCORE_HISTORY_LEN:]
                 a["max_accepted_score"] = max(a.get("max_accepted_score", 0.0), body["score"])
-                # Accept hua — rate thoda badhao (max 25/s) aur gold_ratio (max 0.20)
-                cur_rate = float(a.get("rate", 5.0))
-                a["rate"] = min(25.0, round(cur_rate * 1.05, 3))
-                cur_gr = float(a.get("gold_ratio", 0.10))
-                a["gold_ratio"] = min(0.20, round(cur_gr * 1.02, 4))
-                # Ceiling bhi target score ke hisaab se badha
                 cur_ceil = float(a.get("score_ceiling", DEFAULT_CEILING))
-                a["score_ceiling"] = min(float(MAX_SCORE), max(cur_ceil, body["score"] * 1.05))
+                a["score_ceiling"] = min(float(MAX_SCORE), max(cur_ceil * 1.15, body["score"] * 1.10))
             update_account(db, phone, _upd_ok)
 
             _status(
                 f"play #{db['accounts'][phone].get('plays_done', 0)} | "
-                f"score {body['score']:.0f} (scoops={body['scoops']} golds={body['golds']} "
-                f"serves={body['serves']}) -> +{pts_add:.0f} pts | bal {bal + pts_add:,.0f} | "
-                f"rate→{db['accounts'][phone].get('rate', 5.0):.2f}/s"
+                f"score {body['score']:.0f} -> +{pts_add:.0f} pts | bal {bal + pts_add:,.0f} | "
+                f"ceil→{db['accounts'][phone].get('score_ceiling', 0):.0f}"
             )
         else:
             code = resp.get("code")
@@ -642,19 +680,19 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
                     "serves": body["serves"], "coal_hits": body["coal_hits"],
                 })
                 a["score_history"] = hist[-SCORE_HISTORY_LEN:]
-                if code in SCORE_REJECT_CODES:
-                    # Rate 20% kam, gold_ratio 15% kam
-                    cur_rate = float(a.get("rate", 5.0))
-                    a["rate"] = max(1.0, round(cur_rate * 0.80, 3))
-                    cur_gr = float(a.get("gold_ratio", 0.10))
-                    a["gold_ratio"] = max(0.02, round(cur_gr * 0.85, 4))
-                    cur_ceil = float(a.get("score_ceiling", DEFAULT_CEILING))
-                    a["score_ceiling"] = max(float(MIN_SCORE) + 50.0, cur_ceil * 0.85)
+                if code == "score_implausible":
+                    a["force_safe"] = True
+                    a["score_ceiling"] = max(float(DEFAULT_CEILING), float(a.get("score_ceiling", DEFAULT_CEILING)))
+                elif code in SCORE_REJECT_CODES:
+                    cur = float(a.get("score_ceiling", DEFAULT_CEILING))
+                    a["score_ceiling"] = max(float(DEFAULT_CEILING), cur * 0.88)
             update_account(db, phone, _upd_fail)
 
             if code in SCORE_REJECT_CODES:
                 consecutive_score_rejects += 1
-                _status(f"REJECTED ({code}) x{consecutive_score_rejects} | score={body['score']:.0f} | rate→{db['accounts'][phone].get('rate', 5.0):.2f}/s | ceil→{db['accounts'][phone].get('score_ceiling', 0):.0f}")
+                _status(f"REJECTED ({code}) x{consecutive_score_rejects} | score={body['score']:.0f} | ceil→{db['accounts'][phone].get('score_ceiling', 0):.0f}")
+                if code == "score_implausible":
+                    _status("implausible — next play uses safe stats")
                 if consecutive_score_rejects >= 3:
                     _status("3 rejects — pausing 20m, will settle lower")
                     if stop_ev.wait(1200):
@@ -732,7 +770,7 @@ def add_account_interactive(db):
             "score_ceiling": float(DEFAULT_CEILING), "needs_relogin": False,
             "created_at": now_iso(), "plays_this_hour": 0, "plays_today": 0,
             "hour_key": hour_key(), "day_key": day_key(),
-            "rate": 5.0, "gold_ratio": 0.10,
+            "force_safe": False,
             "enabled": True,
         })
     update_account(db, phone, _upd)
@@ -802,8 +840,7 @@ def _finalize_login(phone, token, device_id, ua, db):
         a.setdefault("score_ceiling", float(DEFAULT_CEILING))
         a.setdefault("plays_done", 0)
         a.setdefault("created_at", now_iso())
-        a.setdefault("rate", 5.0)
-        a.setdefault("gold_ratio", 0.10)
+        a.setdefault("force_safe", False)
     update_account(db, phone, _upd)
     
 
@@ -894,7 +931,7 @@ def run_bot_mode(db, args):
         acct = db["accounts"].get(phone)
         if not acct or not acct.get("token") or acct.get("needs_relogin"):
             return False
-        update_account(db, phone, lambda a: a.update({"enabled": True}))
+        update_account(db, phone, lambda a: a.update({"enabled": True, "force_safe": False}))
         live_status[phone] = "starting…"
         ensure_runner(phone)
         return True
@@ -925,7 +962,7 @@ def run_bot_mode(db, args):
         bot_running["on"] = True
         for ph, acct in list(db["accounts"].items()):
             if acct.get("token") and not acct.get("needs_relogin"):
-                update_account(db, ph, lambda a: a.update({"enabled": True}))
+                update_account(db, ph, lambda a: a.update({"enabled": True, "force_safe": False}))
                 live_status[ph] = "starting…"
                 ensure_runner(ph)
 
@@ -950,15 +987,12 @@ def run_bot_mode(db, args):
                 st = "🔴 stopped"
             plays = a.get("plays_done", 0)
             ceil = float(a.get("score_ceiling", DEFAULT_CEILING))
-            rate = float(a.get("rate", 5.0))
-            gr = float(a.get("gold_ratio", 0.10))
             proxy = a.get("proxy") or "direct"
             pxy_short = proxy.split("://")[-1].split("@")[-1][:28] if proxy != "direct" else "direct"
             lines.append(
                 f"• <code>{ph}</code>\n"
                 f"  bal: <b>{a.get('balance', 0):,.0f} pts</b> (Rs {a.get('rs', 0):,.2f})\n"
                 f"  hourly: {a.get('hourly', '-')} | plays: {plays} | ceil: {ceil:.0f}\n"
-                f"  rate: {rate:.2f}/s | gold: {gr:.3f}\n"
                 f"  px: {pxy_short}\n"
                 f"  <i>{st}</i>"
             )
@@ -1162,7 +1196,7 @@ def run_bot_mode(db, args):
                 return
             tok = v["data"]["token"]
             _finalize_login(st["phone"], tok, st["dev"], st["ua"], db)
-            update_account(db, st["phone"], lambda a: a.update({"enabled": True}))
+            update_account(db, st["phone"], lambda a: a.update({"enabled": True, "force_safe": False}))
             user_state.pop(uid, None)
             live_status[st["phone"]] = "starting…"
             ensure_runner(st["phone"])
@@ -1187,6 +1221,7 @@ def run_bot_mode(db, args):
                 a["ua"] = st["ua"]
                 a["needs_relogin"] = False
                 a["enabled"] = True
+                a["force_safe"] = False
             update_account(db, st["phone"], _upd)
             user_state.pop(uid, None)
             live_status[st["phone"]] = "starting…"
