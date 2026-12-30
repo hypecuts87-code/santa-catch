@@ -40,7 +40,7 @@ PHONE_RE = re.compile(r"^[6-9]\d{9}$")
 OTP_RE = re.compile(r"^\d{4}$")
 
 MIN_SCORE = 100
-MAX_SCORE = 2000
+MAX_SCORE = 5000
 DEFAULT_CEILING = 400
 MAX_PLAYS_PER_HOUR = 15
 MAX_PLAYS_PER_DAY = 200
@@ -401,38 +401,38 @@ def make_consistent_stats(rng, ceiling, learned):
     target_lo = ceiling * 0.88
     target_hi = ceiling * 0.98
 
-    for _ in range(300):
-        total_catches = rng.randint(100, 240)
-        serves = max(1, int(total_catches * rng.uniform(0.15, 0.35)))
-        non_serve = total_catches - serves
-        golds = int(non_serve * rng.uniform(0.15, 0.30))
-        scoops = non_serve - golds
-        if scoops < 20:
-            continue
-        misses = rng.randint(2, 10)
-        coal = rng.randint(0, min(3, misses))
-        base = scoops + 2 * golds + 10 * serves - 1.5 * coal
-        derived = round(k * base, 2)
-        if target_lo <= derived <= target_hi:
-            segments = misses + 1
-            avg_streak = total_catches // segments
-            top_lo = max(1, avg_streak)
-            top_hi = min(total_catches, max(top_lo + 1, avg_streak * 3))
-            top_streak = rng.randint(top_lo, top_hi)
+    for _ in range(200):
+        target = rng.uniform(target_lo, target_hi)
+        serves = max(1, int(round(target / (10.0 * k))))
+        extra_catches = rng.randint(20, 60)
+        golds = extra_catches // 3
+        scoops = extra_catches - golds
+        total_catches = serves + scoops + golds
+        est_score = round(k * (serves * 10 + scoops * 1.0 + golds * 2.0), 2)
+        if target_lo <= est_score <= target_hi:
             return {
-                "score": derived, "scoops": scoops, "golds": golds,
-                "coal_hits": coal, "serves": serves,
-                "top_streak": top_streak, "misses": misses,
+                "score": est_score,
+                "scoops": scoops,
+                "golds": golds,
+                "coal_hits": 0,
+                "serves": serves,
+                "top_streak": total_catches,
+                "misses": 0,
             }
 
-    serves = 20
-    golds = 10
-    scoops = 40
-    base = scoops + 2 * golds + 10 * serves
+    serves = max(1, int(round((target_lo + target_hi) / 2.0 / (10.0 * k))))
+    scoops = 20
+    golds = 5
+    total_catches = serves + scoops + golds
+    est_score = round(k * (serves * 10 + scoops * 1.0 + golds * 2.0), 2)
     return {
-        "score": round(k * base, 2), "scoops": scoops, "golds": golds,
-        "coal_hits": 0, "serves": serves,
-        "top_streak": 15, "misses": 3,
+        "score": est_score,
+        "scoops": scoops,
+        "golds": golds,
+        "coal_hits": 0,
+        "serves": serves,
+        "top_streak": total_catches,
+        "misses": 0,
     }
 
 
