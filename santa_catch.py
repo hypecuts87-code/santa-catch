@@ -552,6 +552,7 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
 
         d = home["data"]
         sc = d.get("santa_catch") or {}
+        log.info("[%s] home_keys=%s sc=%s", phone, list(d.keys()), json.dumps(sc)[:400])
         hl = sc.get("hourly_limit") or {}
         bal = float(d["points"]["balance"] or 0)
         rs = float(d["points"]["value_rupees"] or 0)
@@ -587,6 +588,7 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
             st = client.call("games/santa-catch/start/", method="POST", body={})
             if not st.get("success"):
                 code = st.get("code")
+                log.info("[%s] start_raw=%s", phone, json.dumps(st)[:400])
                 if code == "token_invalid":
                     update_account(db, phone, lambda a: a.update({"token": "", "needs_relogin": True, "enabled": False}))
                     _status("token_invalid on start")
@@ -659,6 +661,7 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
             )
         else:
             code = resp.get("code")
+            log.info("[%s] play_raw=%s", phone, json.dumps(resp)[:400])
 
             def _upd_fail(a):
                 a["last_error"] = code
