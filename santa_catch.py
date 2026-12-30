@@ -42,9 +42,8 @@ OTP_RE = re.compile(r"^\d{4}$")
 MIN_SCORE = 100
 MAX_SCORE = 5000
 DEFAULT_CEILING = 400
-MAX_PLAYS_PER_HOUR = 12
+MAX_PLAYS_PER_HOUR = 15
 MAX_PLAYS_PER_DAY = 260
-# night sleep disabled (0 <= hour < 0 always false)
 NIGHT_START_IST = 0
 NIGHT_END_IST = 0
 CONSECUTIVE_FAIL_PAUSE = 8
@@ -489,7 +488,6 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
     home_backoff = 10
     start_backoff = 10
     consecutive_fails = 0
-    consecutive_score_rejects = 0
     learned = {"k": 1.0, "sample_count": 0, "targets": []}
 
     acct_init = db["accounts"].get(phone) or {}
@@ -617,14 +615,7 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
                 break
 
             ceiling = float(acct.get("score_ceiling", DEFAULT_CEILING))
-            if acct.get("force_safe"):
-                body = {
-                    "score": 285.0, "scoops": 30, "golds": 4,
-                    "coal_hits": 2, "serves": 25, "top_streak": 10, "misses": 5,
-                }
-                update_account(db, phone, lambda a: a.update({"force_safe": False}))
-            else:
-                body = make_consistent_stats(rng, ceiling, learned)
+            body = make_consistent_stats(rng, ceiling, learned)
             body["session"] = session
             body["device_id"] = acct["device_id"]
 
@@ -636,7 +627,6 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
             pd = resp["data"]
             pts_add = float(pd.get("points") or 0.0)
             server_score = pd.get("score", body["score"])
-            consecutive_score_rejects = 0
 
             def _upd_ok(a):
                 a["plays_done"] = a.get("plays_done", 0) + 1
@@ -680,24 +670,13 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
                     "serves": body["serves"], "coal_hits": body["coal_hits"],
                 })
                 a["score_history"] = hist[-SCORE_HISTORY_LEN:]
-                if code == "score_implausible":
-                    a["force_safe"] = True
-                    a["score_ceiling"] = max(float(DEFAULT_CEILING), float(a.get("score_ceiling", DEFAULT_CEILING)))
-                elif code in SCORE_REJECT_CODES:
+                if code in SCORE_REJECT_CODES:
                     cur = float(a.get("score_ceiling", DEFAULT_CEILING))
                     a["score_ceiling"] = max(float(DEFAULT_CEILING), cur * 0.88)
             update_account(db, phone, _upd_fail)
 
             if code in SCORE_REJECT_CODES:
-                consecutive_score_rejects += 1
-                _status(f"REJECTED ({code}) x{consecutive_score_rejects} | score={body['score']:.0f} | ceil→{db['accounts'][phone].get('score_ceiling', 0):.0f}")
-                if code == "score_implausible":
-                    _status("implausible — next play uses safe stats")
-                if consecutive_score_rejects >= 3:
-                    _status("3 rejects — pausing 20m, will settle lower")
-                    if stop_ev.wait(1200):
-                        break
-                    consecutive_score_rejects = 0
+                _status(f"REJECTED ({code}) | score={body['score']:.0f} | ceil→{db['accounts'][phone].get('score_ceiling', 0):.0f}")
             else:
                 _status(f"play failed ({code})")
 
@@ -706,7 +685,7 @@ def run_account_loop(phone, db, stop_ev, on_status=None):
                 _status("token_invalid on play")
                 break
 
-        if stop_ev.wait(random.uniform(2.0, 5.0)):
+        if stop_ev.wait(random.uniform(0.5, 1.5)):
             break
 
     _status("stopped")
@@ -770,7 +749,6 @@ def add_account_interactive(db):
             "score_ceiling": float(DEFAULT_CEILING), "needs_relogin": False,
             "created_at": now_iso(), "plays_this_hour": 0, "plays_today": 0,
             "hour_key": hour_key(), "day_key": day_key(),
-            "force_safe": False,
             "enabled": True,
         })
     update_account(db, phone, _upd)
@@ -840,7 +818,6 @@ def _finalize_login(phone, token, device_id, ua, db):
         a.setdefault("score_ceiling", float(DEFAULT_CEILING))
         a.setdefault("plays_done", 0)
         a.setdefault("created_at", now_iso())
-        a.setdefault("force_safe", False)
     update_account(db, phone, _upd)
     
 
@@ -931,7 +908,7 @@ def run_bot_mode(db, args):
         acct = db["accounts"].get(phone)
         if not acct or not acct.get("token") or acct.get("needs_relogin"):
             return False
-        update_account(db, phone, lambda a: a.update({"enabled": True, "force_safe": False}))
+        update_account(db, phone, lambda a: a.update({"enabled": True}))
         live_status[phone] = "starting…"
         ensure_runner(phone)
         return True
@@ -962,7 +939,7 @@ def run_bot_mode(db, args):
         bot_running["on"] = True
         for ph, acct in list(db["accounts"].items()):
             if acct.get("token") and not acct.get("needs_relogin"):
-                update_account(db, ph, lambda a: a.update({"enabled": True, "force_safe": False}))
+                update_account(db, ph, lambda a: a.update({"enabled": True}))
                 live_status[ph] = "starting…"
                 ensure_runner(ph)
 
@@ -1196,7 +1173,7 @@ def run_bot_mode(db, args):
                 return
             tok = v["data"]["token"]
             _finalize_login(st["phone"], tok, st["dev"], st["ua"], db)
-            update_account(db, st["phone"], lambda a: a.update({"enabled": True, "force_safe": False}))
+            update_account(db, st["phone"], lambda a: a.update({"enabled": True}))
             user_state.pop(uid, None)
             live_status[st["phone"]] = "starting…"
             ensure_runner(st["phone"])
@@ -1221,7 +1198,6 @@ def run_bot_mode(db, args):
                 a["ua"] = st["ua"]
                 a["needs_relogin"] = False
                 a["enabled"] = True
-                a["force_safe"] = False
             update_account(db, st["phone"], _upd)
             user_state.pop(uid, None)
             live_status[st["phone"]] = "starting…"
